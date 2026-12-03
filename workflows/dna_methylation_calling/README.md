@@ -83,6 +83,31 @@ All images are pinned to a registry digest, not just a tag.
   pileup (e.g. `h`, 5hmC) is not interpreted. It is listed in the summary's `mod_codes_seen` and
   warned about in the task log, not silently dropped.
 
+## Isolates with no methylated sites
+
+An isolate can clear every upstream check and still have no site pass the three floors, for
+example one with no active methyltransferase. That is a result, not a failure:
+`annotate_methylation` warns and writes a header-only table, and the isolate stays in every
+panel-wide output. It reads `0` in the summary's site counts and, in `ortholog_matrix`, `0` for
+each gene it carries (`NA` for genes it lacks).
+
+Read a zero together with `positions_covered` and `mean_depth`:
+
+- **Sites `0`, `positions_covered` close to the genome's evaluable positions** — positions were
+  evaluated and none passed.
+- **`positions_covered` `0` or very low** — there was too little depth to judge. This is not
+  evidence that methylation is absent, and the task log says so when no row reaches
+  `min_coverage`.
+
+A zero does not by itself show that the biology is the cause. A library prepared by PCR or
+whole-genome amplification loses native modifications and looks the same, so check the prep,
+and the isolate's methyltransferase genes (`rebase_mtases`, annotation products), before
+interpreting it.
+
+Before annotating, the task checks contig names against the assembly index, on the unfiltered
+bedMethyl: an empty bedMethyl is refused as an upstream problem, and a bedMethyl or GFF3
+naming a contig the assembly lacks is refused with the name.
+
 ## The three-tier landscape
 
 `run_motif_landscape` tests every candidate motif (de novo from modkit and/or predicted from

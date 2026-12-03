@@ -92,16 +92,48 @@ task annotate_methylation {
 
         # Contig-name mismatch between the pileup and the annotation is the
         # classic silent failure: intersect returns zero rows and looks exactly
-        # like "no methylation here". Check for shared names before trusting an
-        # empty result.
-        SHARED=$(comm -12 \
-            <(cut -f1 sites.bed    | sort -u) \
-            <(cut -f1 features.bed | sort -u) | wc -l)
-        if [ "${SHARED}" -eq 0 ]; then
-            echo "ERROR: no contig names shared between the bedMethyl and the annotation." >&2
-            echo "  bedMethyl: $(cut -f1 sites.bed    | sort -u | head -3 | tr '\n' ' ')" >&2
-            echo "  annotation: $(cut -f1 features.bed | sort -u | head -3 | tr '\n' ' ')" >&2
+        # like "no methylation here". It has to be checked against the RAW
+        # bedMethyl and the assembly index, never against the filtered sites:
+        # sites.bed is empty whenever no site clears the thresholds, which is
+        # indistinguishable from a naming mismatch and produced a misleading
+        # "no contig names shared" error for a sample that simply had no sites.
+        # (awk 'NR<=3' rather than head: head can SIGPIPE the producer, which
+        # kills the script under pipefail.)
+        awk -F'\t' '!seen[$1]++ {print $1}' ~{bedmethyl} | LC_ALL=C sort > pileup.contigs
+        cut -f1 genome.txt                 | LC_ALL=C sort > assembly.contigs
+        cut -f1 features.bed               | LC_ALL=C sort -u > feature.contigs
+
+        if [ ! -s pileup.contigs ]; then
+            echo "ERROR: the bedMethyl has no rows at all, so nothing was evaluated." >&2
+            echo "  This is an upstream problem (no mapped reads, or modkit emitted nothing)," >&2
+            echo "  not a lack of methylation. Check this isolate's align_modbam flagstat/" >&2
+            echo "  stdout and its modkit_pileup log." >&2
             exit 1
+        fi
+        # comm has to collate the way the sorts above did.
+        BAD_PILEUP=$(LC_ALL=C comm -23 pileup.contigs assembly.contigs | awk 'NR<=3' | tr '\n' ' ')
+        if [ -n "${BAD_PILEUP}" ]; then
+            echo "ERROR: bedMethyl contig names absent from the assembly index: ${BAD_PILEUP}" >&2
+            echo "  assembly: $(awk 'NR<=3' assembly.contigs | tr '\n' ' ')" >&2
+            exit 1
+        fi
+        BAD_FEATURES=$(LC_ALL=C comm -23 feature.contigs assembly.contigs | awk 'NR<=3' | tr '\n' ' ')
+        if [ -n "${BAD_FEATURES}" ]; then
+            echo "ERROR: annotation contig names absent from the assembly index: ${BAD_FEATURES}" >&2
+            echo "  assembly: $(awk 'NR<=3' assembly.contigs | tr '\n' ' ')" >&2
+            exit 1
+        fi
+
+        # Reaching here, names are consistent, so an empty sites.bed means what
+        # it says: no row cleared the thresholds. Whether that says anything
+        # about the isolate depends on there having been depth to judge from,
+        # so the two cases are worded differently.
+        if [ ! -s sites.bed ]; then
+            COVERED=$(awk -F'\t' -v mincov=~{min_coverage} '$10>=mincov {n++} END {print n+0}' ~{bedmethyl})
+            echo "WARNING: $(wc -l < ~{bedmethyl}) bedMethyl rows, ${COVERED} at >=~{min_coverage}x, none at >=~{min_coverage}x, >=~{min_percent}% modified, >=~{min_mod_reads} modified reads. Writing an empty annotated table." >&2
+            if [ "${COVERED}" -eq 0 ]; then
+                echo "WARNING: no row reaches ~{min_coverage}x, so this is NOT evidence that methylation is absent. Check this isolate's depth." >&2
+            fi
         fi
 
         # --- Sites inside feature bodies -------------------------------------
@@ -172,6 +204,8 @@ task annotate_methylation {
         cpu:            cpu
         disks:          "local-disk ~{disk_gb} SSD"
         preemptible:    1
-        maxRetries:     2
+        # A deterministic filter and join: a failure repeats identically.
+        # Preemption is covered by preemptible above.
+        maxRetries:     0
     }
 }

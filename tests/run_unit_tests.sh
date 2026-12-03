@@ -8,7 +8,8 @@
 #
 # Sections:
 #   - methylation tasks: annotation floors and column layout, ortholog join,
-#     REBASE search, motif landscape statistics
+#     REBASE search, motif landscape statistics, and the whole methylation workflow on
+#     a synthetic panel with one unmethylated isolate
 #   - pyseer_gwas: the annotation join, and the whole workflow end to end against
 #     the real pyseer image
 #   - rna_seq_counts: sample-to-assembly matching, and the whole workflow on
@@ -87,6 +88,52 @@ miniwdl run "${REPO}/tasks/annotate_methylation.wdl" \
         echo "  task failed; see ${WORK}/lowthresh.log"; exit 1; }
 OUT2="$(find "${WORK}/lowthresh" -name 'lowthresh_methylation_annotated.tsv' | head -1)"
 check "min_percent=10 recovers partial site" "4" "$(awk 'NR>1' "${OUT2}" | wc -l | tr -d ' ')"
+
+# Zero sites is a result, not an error: rows are evaluated, none pass, and the
+# table comes out header-only. (The contig check once ran on the filtered sites,
+# so this case failed as "no contig names shared".)
+am_run() {   # am_run NAME BEDMETHYL GFF [key=value ...]
+    local name="$1" bed="$2" gff="$3"; shift 3
+    miniwdl run "${REPO}/tasks/annotate_methylation.wdl" \
+        bedmethyl="${bed}" sample_name="${name}" reference_gff="${gff}" \
+        reference_fai="${FIX}/reference.fa.fai" "$@" \
+        --dir "${WORK}/${name}" --verbose > "${WORK}/${name}.log" 2>&1
+}
+am_zero() {   # am_zero LABEL NAME key=value
+    local label="$1" name="$2"; shift 2
+    if am_run "${name}" "${FIX}/pileup.bedmethyl.bed" "${FIX}/reference.gff3" "$@"; then
+        local tsv; tsv="$(find "${WORK}/${name}" -path '*/out/*' -name "${name}_methylation_annotated.tsv" | head -1)"
+        check "${label}: header-only table" "1/0" \
+            "$(wc -l < "${tsv}" | tr -d ' ')/$(awk 'NR>1' "${tsv}" | wc -l | tr -d ' ')"
+        check "${label}: counts are zero" "0 0" \
+            "$(cat "$(find "${WORK}/${name}" -name N_ANNOTATED | head -1)" | tr -d ' ') $(cat "$(find "${WORK}/${name}" -name N_LOCI | head -1)" | tr -d ' ')"
+    else
+        check "${label}: task succeeds" "success" "failed"
+    fi
+}
+said() { grep -rqF -- "$2" "${WORK}/$1" "${WORK}/$1.log" && echo yes || echo no; }
+am_refuses() {   # am_refuses LABEL NAME BEDMETHYL GFF EXPECTED_TEXT
+    if am_run "$2" "$3" "$4"; then
+        check "$1" "refused" "succeeded"
+    else
+        check "$1" "yes" "$(said "$2" "$5")"
+    fi
+}
+
+am_zero "no site passes" am_zero_site min_percent=101
+check "...and the log says why" "yes" "$(said am_zero_site 'none at >=10x')"
+am_zero "no site has depth" am_no_depth min_coverage=100000
+check "...and is not read as unmethylated" "yes" "$(said am_no_depth 'NOT evidence that methylation is absent')"
+
+: > "${WORK}/empty.bed"
+am_refuses "empty bedMethyl is refused" am_empty "${WORK}/empty.bed" "${FIX}/reference.gff3" \
+    "no rows at all"
+awk 'BEGIN{FS=OFS="\t"} {$1="chrX"; print}' "${FIX}/pileup.bedmethyl.bed" > "${WORK}/renamed.bed"
+am_refuses "unknown bedMethyl contig is named" am_bad_bed "${WORK}/renamed.bed" "${FIX}/reference.gff3" \
+    "absent from the assembly index: chrX"
+sed 's/^NC_TEST/ctg_renamed/' "${FIX}/reference.gff3" > "${WORK}/renamed.gff3"
+am_refuses "unknown annotation contig is named" am_bad_gff "${FIX}/pileup.bedmethyl.bed" "${WORK}/renamed.gff3" \
+    "annotation contig names absent from the assembly index: ctg_renamed"
 
 # --------------------------------------------------------------------------
 echo "methylation_orthologs"
@@ -360,6 +407,51 @@ python3 "${WORK}/summarise.py" \
     "${WORK}/by_motif_mixed.tsv" /dev/null
 check "summary: offset in one isolate, window in another is mixed" "mixed" \
     "$(awk -F'\t' 'NR==2{print $9}' "${WORK}/by_motif_mixed.tsv")"
+
+# An isolate with no candidate motifs has a header-only landscape table. It is
+# still one of the panel's isolates.
+head -n1 "${WORK}/iso2_offset_landscape.tsv" > "${WORK}/iso3_empty_landscape.tsv"
+python3 "${WORK}/summarise.py" \
+    "${MOTIF_FIX}/iso1_landscape.tsv,${MOTIF_FIX}/iso2_landscape.tsv,${WORK}/iso3_empty_landscape.tsv" - "" \
+    "${WORK}/by_motif_empty.tsv" /dev/null
+check "summary: isolate with no motifs counts toward the total" "2/3" \
+    "$(awk -F'\t' 'NR==2{print $3"/"$4}' "${WORK}/by_motif_empty.tsv")"
+
+# --------------------------------------------------------------------------
+echo "dna_methylation_calling (whole workflow, one isolate with no methylated sites)"
+# Three synthetic isolates, see make_zero_site_panel.py: isoA and isoB carry 6mA
+# on GATC, isoZ carries none. The zero-site isolate must appear in every output
+# with explicit zeros, NA only for the gene it does not carry.
+ZP="${WORK}/zero_panel"
+python3 "${FIX}/make_zero_site_panel.py" "${ZP}"
+miniwdl run "${REPO}/workflows/dna_methylation_calling/dna_methylation_calling.wdl" \
+    -i "${ZP}/inputs.json" --dir "${WORK}/zero_wf/." > "${WORK}/zero_wf.log" 2>&1 || {
+        echo "  workflow failed; see ${WORK}/zero_wf.log"; tail -n 5 "${WORK}/zero_wf.log"; exit 1; }
+zp_out() { find "${WORK}/zero_wf/out/$1" -name "$2" | head -1; }
+zp_col() {   # zp_col FILE ROW_KEY COLUMN_NAME [KEY_COLUMN_NUMBER]
+    awk -F'\t' -v k="$2" -v c="$3" -v kc="${4:-1}" 'NR==1{for(i=1;i<=NF;i++)h[$i]=i; next} $kc==k{print $(h[c]); exit}' "$1"
+}
+ZSUM="$(zp_out summary_tsv 'methylation_summary.tsv')"
+ZMAT="$(zp_out ortholog_matrix 'methylation_by_ortholog_matrix.tsv')"
+ZMOT="$(zp_out motif_summary 'landscape_summary_by_motif.tsv')"
+ZLONG="$(zp_out methylation_long 'methylation_calls_long.tsv')"
+check "all three isolates are in the summary" "3" "$(awk 'NR>1' "${ZSUM}" | wc -l | tr -d ' ')"
+check "isoZ: no 6mA sites"                    "0" "$(zp_col "${ZSUM}" isoZ n_sites_6mA)"
+check "isoZ: positions were evaluated"        "yes" \
+    "$([ "$(zp_col "${ZSUM}" isoZ positions_covered)" -gt 10000 ] && echo yes || echo no)"
+check "isoZ: no motifs found"                 "0" "$(zp_col "${ZSUM}" isoZ n_motifs)"
+check "isoA: planted GATC sites are called"   "yes" \
+    "$([ "$(zp_col "${ZSUM}" isoA n_sites_6mA)" -gt 100 ] && echo yes || echo no)"
+check "isoZ annotated table is header-only"   "1" \
+    "$(wc -l < "$(zp_out annotated_tables 'isoZ_methylation_annotated.tsv')" | tr -d ' ')"
+check "isoZ table with motifs is header-only" "1" \
+    "$(wc -l < "$(zp_out annotated_tables_with_motifs 'isoZ_methylation_annotated_with_motifs.tsv')" | tr -d ' ')"
+check "long table holds only the methylated isolates" "isoA,isoB" \
+    "$(awk -F'\t' 'NR>1{print $1}' "${ZLONG}" | sort -u | paste -sd, -)"
+check "matrix: gene isoZ carries is 0"        "0"  "$(zp_col "${ZMAT}" group_02 isoZ)"
+check "matrix: gene isoZ lacks is NA"         "NA" "$(zp_col "${ZMAT}" group_01 isoZ)"
+check "motif summary: GATC tested in 2 of 3"  "2/3" \
+    "$(awk -F'\t' '$1=="GATC" && $2=="a"{print $3"/"$4}' "${ZMOT}")"
 
 # --------------------------------------------------------------------------
 echo "align_modbam length filter"
