@@ -37,12 +37,13 @@ task motif_landscape_summary {
         # ---- motif-level -----------------------------------------------------
         by_motif = defaultdict(list)  # (motif, code) -> [in_motif_mean_pct, ...]
         scoring_modes = defaultdict(set)  # (motif, code) -> {"offset", "window"}
-        n_isolates_seen = 0
-        seen_samples = set()
+        # One table per isolate, so count tables rather than the sample names
+        # inside them: an isolate with no candidate motifs has a header-only
+        # table and is still part of the panel.
+        n_isolates = len(landscape_paths)
         for path in landscape_paths:
             with open(path, newline="") as fh:
                 for row in csv.DictReader(fh, delimiter="\t"):
-                    seen_samples.add(row["sample"])
                     pct = row.get("in_motif_mean_pct", "NA")
                     if pct == "NA":
                         continue
@@ -50,8 +51,6 @@ task motif_landscape_summary {
                     # Landscape tables from before the scoring column existed
                     # were all window-scored.
                     scoring_modes[(row["motif"], row["mod_code"])].add(row.get("scoring") or "window")
-        n_isolates_seen = len(seen_samples)
-
         motif_rows = []
         for (motif, code), vals in by_motif.items():
             mean = statistics.mean(vals)
@@ -61,7 +60,7 @@ task motif_landscape_summary {
             # wherever the window holds unmethylated bases of the same type.
             modes = scoring_modes[(motif, code)]
             scoring = next(iter(modes)) if len(modes) == 1 else "mixed"
-            motif_rows.append([motif, code, len(vals), n_isolates_seen,
+            motif_rows.append([motif, code, len(vals), n_isolates,
                                 "%.2f" % mean, "%.2f" % min(vals), "%.2f" % max(vals),
                                 "%.3f" % cv, scoring])
         motif_rows.sort(key=lambda r: -float(r[7]))
@@ -122,7 +121,7 @@ task motif_landscape_summary {
             w.writerows(gene_rows)
 
         sys.stderr.write("%d motifs, %d genes summarised across %d isolates\n"
-                         % (len(motif_rows), len(gene_rows), n_isolates_seen))
+                         % (len(motif_rows), len(gene_rows), n_isolates))
         PY
         # No de-indenting here: WDL strips the command block's common
         # leading whitespace before the shell ever sees it, so the heredoc

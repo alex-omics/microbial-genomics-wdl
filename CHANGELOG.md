@@ -1,6 +1,10 @@
 # Changelog
 
 ## [Unreleased]
+### Fixed
+- `tasks/annotate_methylation.wdl` - An isolate with no site passing the floors failed with `no contig names shared between the bedMethyl and the annotation`, because the contig check read the filtered sites. It now checks the unfiltered bedMethyl and the GFF3 against the assembly index, refuses an empty bedMethyl with its own message, and otherwise warns and writes a header-only table, saying when no position had enough depth to judge. No longer retried on failure
+- `tasks/motif_landscape_summary.wdl` - `n_isolates_total` left out any isolate that had no candidate motifs
+
 ### Added
 - `tasks/validate_annotation.wdl` - `validate_annotation` stops an isolate before alignment if its assembly and annotation do not belong together: the annotator's FASTA must match the assembly's contig names and lengths, the GFF3 may name only those contigs and must agree with its own `##sequence-region` lengths, and the proteins must be features of the GFF3. Catches a GFF from another isolate even where the annotator numbered every isolate's contigs and genes alike, which otherwise labels every methylated site with the wrong isolate's genes. Also reports contigs, genome size, GC% and CDS count
 - `tasks/modkit.wdl` - `modkit_pileup` reports every modification code in the pileup (`mod_codes_seen`) and warns about any other than `a`, `21839` and `m`, which were previously dropped from every count without a trace
